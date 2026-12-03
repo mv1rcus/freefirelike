@@ -1,0 +1,416 @@
+"""
+Free Fire Like API — implementação limpa, feita do zero.
+
+O que ela faz (igual à ideia do projeto de referência):
+  GET /player?uid=<UID>&server_name=BR
+      Consulta o perfil no Garena (GetPlayerPersonalShow) e devolve
+      apelido, UID e quantidade atual de likes.
+
+  GET /like?uid=<UID>&server_name=BR[&count=1000]
+      Consulta os likes antes, envia likes para o UID
+      (LikeProfile) e consulta de novo, devolvendo a diferença real.
+
+Como funciona por baixo:
+  - As mensagens para a Garena são protobuf no formato binário
+    (like: uid=1/int64, region=2/string;
+     consulta: saturn_=1/int64, garena=2/int64;
+     resposta: Info{ AccountInfo=1/BasicInfo{ UID=1, PlayerNickname=3, Likes=21 } })
+  - O payload é cifrado em AES-CBC com a chave/IV públicas do
+    protocolo do cliente Free Fire e enviado como hexadecimal.
+  - A autenticação é um JWT Bearer de uma conta Free Fire válida.
+
+PONTO IMPORTANTE — sem mágica:
+  Likes reais só acontecem com tokens JWT válidos da Garena.
+  Um token = uma conta que pode curtir o alvo. Tokens expiram e
+  precisam ser renovados. Sem token válido, a Garena responde
+  erro e a API devolve isso de forma explícita — ela não inventa
+  likes. Coloque os SEUS tokens em tokens/token_br.json (ou nas
+  variáveis de ambiente FF_TOKENS_BR / FF_TOKENS_IND / FF_TOKENS_BD).
+  Nunca commite tokens reais: veja tokens/*.example.json e .gitignore.
+"""
+
+import asyncio
+import binascii
+import json
+import os
+
+import aiohttp
+import requests
+from Crypto.Cipher import AES
+from Crypto.Util.Padding import pad, unpad
+from flask import Flask, jsonify, request
+
+# ---------------------------------------------------------------------------
+# Protocolo (constantes públicas do cliente Free Fire)
+# ---------------------------------------------------------------------------
+MAIN_KEY = b"Yg&tc%DEuh6%Zc^8"
+MAIN_IV = b"6oyZDr22E3ychjM%"
+
+RELEASE_VERSION = os.environ.get("FF_RELEASE_VERSION", "OB51")
+USER_AGENT = os.environ.get(
+    "FF_USER_AGENT",
+    "Dalvik/2.1.0 (Linux; U; Android 9; ASUS_Z01QD Build/PI)",
+)
+
+SERVERS = {
+    "IND": "https://client.ind.freefiremobile.com",
+    "BR": "https://client.us.freefiremobile.com",
+    "US": "https://client.us.freefiremobile.com",
+    "SAC": "https://client.us.freefiremobile.com",
+    "NA": "https://client.us.freefiremobile.com",
+}
+DEFAULT_SERVER = "https://clientbp.ggblueshark.com"
+
+TOKEN_FILES = {
+    "IND": "token_ind.json",
+    "BR": "token_br.json",
+    "US": "token_br.json",
+    "SAC": "token_br.json",
+    "NA": "token_br.json",
+}
+DEFAULT_TOKEN_FILE = "token_bd.json"
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+TOKENS_DIR = os.path.join(BASE_DIR, "tokens")
+
+app = Flask(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Protobuf — codificação/decodificação manual (sem arquivos gerados)
+# ---------------------------------------------------------------------------
+def _varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _tag(field_number: int, wire_type: int) -> bytes:
+    return _varint((field_number << 3) | wire_type)
+
+
+def encode_like(uid: int, region: str) -> bytes:
+    """like { int64 uid = 1; string region = 2; }"""
+    region_bytes = region.encode("utf-8")
+    return (
+        _tag(1, 0) + _varint(uid)
+        + _tag(2, 2) + _varint(len(region_bytes)) + region_bytes
+    )
+
+
+def encode_uid_query(uid: int) -> bytes:
+    """uid_generator { int64 saturn_ = 1; int64 garena = 2; }"""
+    return _tag(1, 0) + _varint(uid) + _tag(2, 0) + _varint(1)
+
+
+def _read_varint(data: bytes, pos: int):
+    result = 0
+    shift = 0
+    while pos < len(data):
+        b = data[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+    raise ValueError("varint incompleto")
+
+
+def parse_protobuf(data: bytes) -> dict:
+    """Parser genérico: {nº do campo: [(wire_type, valor), ...]}."""
+    fields = {}
+    pos = 0
+    while pos < len(data):
+        tag, pos = _read_varint(data, pos)
+        field_number, wire_type = tag >> 3, tag & 0x07
+        if wire_type == 0:
+            value, pos = _read_varint(data, pos)
+        elif wire_type == 2:
+            length, pos = _read_varint(data, pos)
+            value = data[pos:pos + length]
+            pos += length
+        elif wire_type == 5:
+            value = data[pos:pos + 4]
+            pos += 4
+        elif wire_type == 1:
+            value = data[pos:pos + 8]
+            pos += 8
+        else:
+            raise ValueError(f"wire_type {wire_type} não suportado")
+        fields.setdefault(field_number, []).append((wire_type, value))
+    return fields
+
+
+def decode_info(data: bytes):
+    """Info { BasicInfo AccountInfo = 1; }
+    BasicInfo { int64 UID = 1; string PlayerNickname = 3; int64 Likes = 21; }"""
+    try:
+        top = parse_protobuf(data)
+        account_raw = top.get(1, [(None, None)])[0][1]
+        if not isinstance(account_raw, (bytes, bytearray)):
+            return None
+        info = parse_protobuf(bytes(account_raw))
+        uid = info.get(1, [(None, 0)])[0][1]
+        nickname_raw = info.get(3, [(None, b"")])[0][1]
+        likes = info.get(21, [(None, 0)])[0][1]
+        if not uid:
+            return None
+        nickname = (
+            nickname_raw.decode("utf-8", errors="replace")
+            if isinstance(nickname_raw, (bytes, bytearray)) else str(nickname_raw)
+        )
+        return {"UID": int(uid), "PlayerNickname": nickname, "Likes": int(likes)}
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Criptografia AES-CBC (payload de ida; resposta pode vir cifrada ou não)
+# ---------------------------------------------------------------------------
+def encrypt_message(plaintext: bytes) -> str:
+    cipher = AES.new(MAIN_KEY, AES.MODE_CBC, MAIN_IV)
+    return binascii.hexlify(cipher.encrypt(pad(plaintext, AES.block_size))).decode()
+
+
+def try_decrypt(data: bytes):
+    try:
+        cipher = AES.new(MAIN_KEY, AES.MODE_CBC, MAIN_IV)
+        return unpad(cipher.decrypt(data), AES.block_size)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Tokens
+# ---------------------------------------------------------------------------
+def _tokens_from_value(value):
+    tokens = []
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return tokens
+        if value.startswith("["):
+            try:
+                value = json.loads(value)
+            except Exception:
+                value = [value]
+        else:
+            value = [v.strip() for v in value.split(",") if v.strip()]
+    if isinstance(value, dict):
+        value = value.get("tokens") or value.get("token") or []
+        if isinstance(value, str):
+            value = [value]
+    if isinstance(value, list):
+        for item in value:
+            if isinstance(item, dict):
+                token = item.get("token") or item.get("jwt") or item.get("access_token")
+            else:
+                token = item
+            if token and isinstance(token, str):
+                token = token.strip()
+                if token.lower().startswith("bearer "):
+                    token = token[7:].strip()
+                # ignora placeholders de exemplo
+                if token and "SEU_TOKEN" not in token and "EXEMPLO" not in token:
+                    tokens.append(token)
+    return tokens
+
+
+def load_tokens(region: str):
+    """Carrega tokens da região: 1º variável de ambiente, depois arquivo."""
+    region = (region or "").upper()
+    tokens = []
+
+    for env_name in (f"FF_TOKENS_{region}", f"FF_TOKEN_{region}", "FF_TOKENS"):
+        if os.environ.get(env_name):
+            tokens.extend(_tokens_from_value(os.environ[env_name]))
+
+    filename = TOKEN_FILES.get(region, DEFAULT_TOKEN_FILE)
+    path = os.path.join(TOKENS_DIR, filename)
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                tokens.extend(_tokens_from_value(json.load(f)))
+        except Exception:
+            pass
+
+    seen, unique = set(), []
+    for t in tokens:
+        if t not in seen:
+            seen.add(t)
+            unique.append(t)
+    return unique
+
+
+def server_for(region: str) -> str:
+    return SERVERS.get((region or "").upper(), DEFAULT_SERVER)
+
+
+def headers_for(token: str) -> dict:
+    return {
+        "User-Agent": USER_AGENT,
+        "Connection": "Keep-Alive",
+        "Accept-Encoding": "gzip",
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Expect": "100-continue",
+        "X-Unity-Version": "2018.4.11f1",
+        "X-GA": "v1 1",
+        "ReleaseVersion": RELEASE_VERSION,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Comunicação com a Garena
+# ---------------------------------------------------------------------------
+def get_player_info(uid: int, region: str, token: str):
+    """Consulta GetPlayerPersonalShow. Devolve (info_dict, erro_ou_None)."""
+    url = f"{server_for(region)}/GetPlayerPersonalShow"
+    payload = bytes.fromhex(encrypt_message(encode_uid_query(uid)))
+    try:
+        resp = requests.post(url, data=payload, headers=headers_for(token), timeout=20)
+    except Exception as exc:
+        return None, f"falha de rede ao falar com a Garena: {exc}"
+    if resp.status_code != 200:
+        return None, f"Garena retornou HTTP {resp.status_code} em GetPlayerPersonalShow"
+    info = decode_info(resp.content)
+    if info is None:
+        decrypted = try_decrypt(resp.content)
+        if decrypted:
+            info = decode_info(decrypted)
+    if info is None:
+        return None, "não consegui decodificar a resposta da Garena (token inválido/expirado ou protocolo mudou)"
+    return info, None
+
+
+async def _send_one(session, url, payload, token):
+    try:
+        async with session.post(url, data=payload, headers=headers_for(token), timeout=aiohttp.ClientTimeout(total=20)) as resp:
+            return resp.status
+    except Exception:
+        return 0
+
+
+async def send_likes(uid: int, region: str, tokens, count: int):
+    url = f"{server_for(region)}/LikeProfile"
+    payload = bytes.fromhex(encrypt_message(encode_like(uid, region)))
+    semaphore = asyncio.Semaphore(25)
+    async with aiohttp.ClientSession() as session:
+        async def one(i):
+            async with semaphore:
+                return await _send_one(session, url, payload, tokens[i % len(tokens)])
+        statuses = await asyncio.gather(*[one(i) for i in range(count)])
+    ok = sum(1 for s in statuses if s == 200)
+    return {"requests_sent": count, "http_200": ok, "tokens_used": len(tokens)}
+
+
+# ---------------------------------------------------------------------------
+# Rotas
+# ---------------------------------------------------------------------------
+@app.route("/")
+def index():
+    return jsonify({
+        "name": "free-fire-like-api",
+        "status": "ok",
+        "endpoints": {
+            "player": "/player?uid=<UID>&server_name=BR",
+            "like": "/like?uid=<UID>&server_name=BR&count=1000",
+            "health": "/health",
+        },
+        "regions": ["IND", "BR", "US", "SAC", "NA", "BD"],
+    })
+
+
+@app.route("/health")
+def health():
+    return jsonify({
+        "status": "ok",
+        "release_version": RELEASE_VERSION,
+        "tokens_loaded": {
+            region: len(load_tokens(region))
+            for region in ["IND", "BR", "US", "SAC", "NA", "BD"]
+        },
+    })
+
+
+def _parse_params():
+    uid_raw = request.args.get("uid", "").strip()
+    region = (request.args.get("server_name") or request.args.get("region") or "BR").strip().upper()
+    if not uid_raw or not uid_raw.isdigit():
+        return None, None, (jsonify({"error": "parâmetro 'uid' é obrigatório e deve ser numérico"}), 400)
+    return int(uid_raw), region, None
+
+
+@app.route("/player")
+def player():
+    uid, region, err = _parse_params()
+    if err:
+        return err
+    tokens = load_tokens(region)
+    if not tokens:
+        return jsonify({
+            "error": "nenhum token válido para essa região",
+            "hint": f"adicione seus tokens em tokens/{TOKEN_FILES.get(region, DEFAULT_TOKEN_FILE)} ou na variável FF_TOKENS_{region}",
+        }), 503
+    info, error = get_player_info(uid, region, tokens[0])
+    if info is None:
+        return jsonify({"error": error or "falha ao consultar o jogador"}), 502
+    return jsonify(info)
+
+
+@app.route("/like")
+def like():
+    uid, region, err = _parse_params()
+    if err:
+        return err
+    try:
+        count = int(request.args.get("count", "1000"))
+    except ValueError:
+        return jsonify({"error": "parâmetro 'count' deve ser numérico"}), 400
+    count = max(1, min(count, 1000))
+
+    tokens = load_tokens(region)
+    if not tokens:
+        return jsonify({
+            "error": "nenhum token válido para essa região",
+            "hint": f"adicione seus tokens em tokens/{TOKEN_FILES.get(region, DEFAULT_TOKEN_FILE)} ou na variável FF_TOKENS_{region}",
+        }), 503
+
+    before, error = get_player_info(uid, region, tokens[0])
+    if before is None:
+        return jsonify({"error": error or "falha ao consultar o jogador antes dos likes"}), 502
+
+    sent = asyncio.run(send_likes(uid, region, tokens, count))
+
+    after, error = get_player_info(uid, region, tokens[0])
+    if after is None:
+        return jsonify({
+            "error": error or "falha ao consultar o jogador depois dos likes",
+            "LikesbeforeCommand": before["Likes"],
+            "PlayerNickname": before["PlayerNickname"],
+            "UID": before["UID"],
+        }), 502
+
+    given = after["Likes"] - before["Likes"]
+    return jsonify({
+        "LikesGivenByAPI": given,
+        "LikesbeforeCommand": before["Likes"],
+        "LikesafterCommand": after["Likes"],
+        "PlayerNickname": after["PlayerNickname"],
+        "UID": after["UID"],
+        "status": 1 if given != 0 else 2,
+        "requests_sent": sent["requests_sent"],
+        "http_200": sent["http_200"],
+        "tokens_used": sent["tokens_used"],
+    })
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")))
+
