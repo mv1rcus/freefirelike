@@ -10,6 +10,15 @@ O que ela faz (igual à ideia do projeto de referência):
       Consulta os likes antes, envia likes para o UID
       (LikeProfile) e consulta de novo, devolvendo a diferença real.
 
+  GET /token?uid=<UID>&password=<SENHA>
+      Converte um par UID+senha de conta guest que JÁ EXISTE em
+      um JWT válido (token/grant da Garena + MajorLogin).
+      Não cria contas novas — a Garena não permite criar conta
+      guest por HTTP (o registro exige assinatura HMAC da MSDK,
+      que não é pública). Precisa da variável FF_CLIENT_SECRET
+      configurada (segredo compartilhado público do cliente do
+      jogo, presente em vários repositórios públicos).
+
 Como funciona por baixo:
   - As mensagens para a Garena são protobuf no formato binário
     (like: uid=1/int64, region=2/string;
@@ -46,11 +55,28 @@ from flask import Flask, jsonify, request
 MAIN_KEY = b"Yg&tc%DEuh6%Zc^8"
 MAIN_IV = b"6oyZDr22E3ychjM%"
 
-RELEASE_VERSION = os.environ.get("FF_RELEASE_VERSION", "OB51")
+RELEASE_VERSION = os.environ.get("FF_RELEASE_VERSION", "OB55")
+UNITY_VERSION = os.environ.get("FF_UNITY_VERSION", "2018.4.12f1")
+CLIENT_VERSION = os.environ.get("FF_CLIENT_VERSION", "1.134.14")
 USER_AGENT = os.environ.get(
     "FF_USER_AGENT",
     "Dalvik/2.1.0 (Linux; U; Android 9; ASUS_Z01QD Build/PI)",
 )
+
+# Conversão guest UID+senha -> JWT (contas que já existem)
+GUEST_CLIENT_ID = "100067"
+TOKEN_GRANT_HOSTS = [
+    "https://100067.connect.garena.com",
+    "https://ffmconnect.live.gop.garenanow.com",
+]
+# MajorLogin: hosts usados pelo código público atual (OB55). São
+# proxies de terceiros, não domínios da Garena — a Garena não
+# publica um host MajorLogin direto. Tentamos em ordem.
+MAJOR_LOGIN_HOSTS = [
+    "https://loginbp.ppmainecoonghj.com",
+    "https://loginbp.ggblueshark.com",
+    "https://loginbp.ggpolarbear.com",
+]
 
 SERVERS = {
     "IND": "https://client.ind.freefiremobile.com",
@@ -260,10 +286,181 @@ def headers_for(token: str) -> dict:
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/x-www-form-urlencoded",
         "Expect": "100-continue",
-        "X-Unity-Version": "2018.4.11f1",
+        "X-Unity-Version": UNITY_VERSION,
         "X-GA": "v1 1",
         "ReleaseVersion": RELEASE_VERSION,
     }
+
+
+def _major_login_headers() -> dict:
+    return {
+        "User-Agent": USER_AGENT,
+        "Content-Type": "application/octet-stream",
+        "Expect": "100-continue",
+        "X-Unity-Version": UNITY_VERSION,
+        "X-GA": "v1 1",
+        "ReleaseVersion": RELEASE_VERSION,
+    }
+
+
+def _collect_strings(fields: dict, out: list):
+    """Coleta recursivamente todos os valores string de um protobuf."""
+    for values in fields.values():
+        for wire_type, value in values:
+            if wire_type == 2 and isinstance(value, (bytes, bytearray)):
+                try:
+                    text = bytes(value).decode("utf-8")
+                except Exception:
+                    continue
+                if text:
+                    out.append(text)
+                try:
+                    _collect_strings(parse_protobuf(bytes(value)), out)
+                except Exception:
+                    pass
+
+
+def extract_jwt_from_login_res(data: bytes):
+    """Extrai (token, lock_region, server_url) de uma resposta MajorLogin.
+
+    A resposta pode vir cifrada (AES) ou não, e em protobuf ou JSON.
+    O JWT é o valor que começa com 'eyJ'; procuramos em todos os
+    campos string do protobuf, sem depender do número do campo.
+    """
+    candidates = [data]
+    decrypted = try_decrypt(data)
+    if decrypted:
+        candidates.append(decrypted)
+    for blob in candidates:
+        try:
+            parsed = json.loads(blob.decode("utf-8"))
+            if isinstance(parsed, dict):
+                token = parsed.get("token") or parsed.get("jwt")
+                if token:
+                    return token, parsed.get("lockRegion"), parsed.get("serverUrl")
+        except Exception:
+            pass
+        try:
+            fields = parse_protobuf(blob)
+        except Exception:
+            continue
+        strings = []
+        _collect_strings(fields, strings)
+        token = next((s for s in strings if s.startswith("eyJ")), None)
+        if token:
+            server_url = next((s for s in strings if s.startswith("http")), None)
+            lock_region = next(
+                (s for s in strings if s != token and s != server_url and len(s) <= 4 and s.isalpha()),
+                None,
+            )
+            return token, lock_region, server_url
+    return None, None, None
+
+
+def guest_access_token(uid: int, password: str, client_secret: str):
+    """token/grant da Garena: UID+senha guest -> (access_token, open_id).
+
+    Devolve (access_token, open_id, erro_ou_None).
+    """
+    payload = {
+        "uid": str(uid),
+        "password": password,
+        "response_type": "token",
+        "client_type": "2",
+        "client_secret": client_secret,
+        "client_id": GUEST_CLIENT_ID,
+    }
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Connection": "Keep-Alive",
+        "Accept-Encoding": "gzip",
+        "Content-Type": "application/x-www-form-urlencoded",
+    }
+    last_error = "sem resposta da Garena"
+    for host in TOKEN_GRANT_HOSTS:
+        try:
+            resp = requests.post(
+                f"{host}/oauth/guest/token/grant",
+                data=payload,
+                headers=headers,
+                timeout=20,
+            )
+        except Exception as exc:
+            last_error = f"falha de rede em token/grant ({host}): {exc}"
+            continue
+        if resp.status_code != 200:
+            last_error = f"Garena retornou HTTP {resp.status_code} em token/grant"
+            continue
+        try:
+            data = resp.json()
+        except Exception:
+            last_error = "resposta da Garena em token/grant não é JSON"
+            continue
+        if isinstance(data, dict) and data.get("access_token") and data.get("open_id"):
+            return data["access_token"], data["open_id"], None
+        err = (data.get("error") if isinstance(data, dict) else None) or "credenciais guest inválidas"
+        last_error = f"token/grant recusado pela Garena: {err}"
+    return None, None, last_error
+
+
+def encode_login_req(open_id: str, access_token: str) -> bytes:
+    """LoginReq { open_id, open_id_type='4', login_token, orign_platform_type='4' }.
+
+    Payload de 4 campos usado pelo código público (kaifcodec/OB50).
+    Na OB55 o MajorLogin completo tem ~100 campos, então este
+    payload simples pode ser recusado — o erro da Garena é devolvido
+    sem inventar token.
+    """
+    return json.dumps({
+        "open_id": open_id,
+        "open_id_type": "4",
+        "login_token": access_token,
+        "orign_platform_type": "4",
+    }).encode("utf-8")
+
+
+def major_login(open_id: str, access_token: str):
+    """MajorLogin: (access_token, open_id) -> JWT do jogo.
+
+    Devolve (token, lock_region, server_url, erro_ou_None).
+    """
+    payload = bytes.fromhex(encrypt_message(encode_login_req(open_id, access_token)))
+    last_error = "sem resposta do MajorLogin"
+    for host in MAJOR_LOGIN_HOSTS:
+        try:
+            resp = requests.post(
+                f"{host}/MajorLogin",
+                data=payload,
+                headers=_major_login_headers(),
+                timeout=20,
+            )
+        except Exception as exc:
+            last_error = f"falha de rede em MajorLogin ({host}): {exc}"
+            continue
+        if resp.status_code != 200:
+            last_error = f"MajorLogin retornou HTTP {resp.status_code} ({host})"
+            continue
+        token, lock_region, server_url = extract_jwt_from_login_res(resp.content)
+        if token and token != "0":
+            return token, lock_region, server_url, None
+        last_error = f"MajorLogin ({host}) não devolveu JWT (payload recusado ou protocolo mudou)"
+    return None, None, None, last_error
+
+
+def guest_to_jwt(uid: int, password: str, client_secret: str):
+    """Converte UID+senha guest existente em JWT. Devolve (dict, erro)."""
+    access_token, open_id, error = guest_access_token(uid, password, client_secret)
+    if error:
+        return None, {"step": "token_grant", "error": error}
+    token, lock_region, server_url, error = major_login(open_id, access_token)
+    if error:
+        return None, {"step": "major_login", "error": error}
+    return {
+        "token": token,
+        "open_id": open_id,
+        "lock_region": lock_region,
+        "server_url": server_url,
+    }, None
 
 
 # ---------------------------------------------------------------------------
@@ -321,6 +518,7 @@ def index():
         "endpoints": {
             "player": "/player?uid=<UID>&server_name=BR",
             "like": "/like?uid=<UID>&server_name=BR&count=1000",
+            "token": "/token?uid=<UID>&password=<SENHA>",
             "health": "/health",
         },
         "regions": ["IND", "BR", "US", "SAC", "NA", "BD"],
@@ -332,6 +530,9 @@ def health():
     return jsonify({
         "status": "ok",
         "release_version": RELEASE_VERSION,
+        "client_version": CLIENT_VERSION,
+        "unity_version": UNITY_VERSION,
+        "token_endpoint": "configurado" if os.environ.get("FF_CLIENT_SECRET") else "sem FF_CLIENT_SECRET",
         "tokens_loaded": {
             region: len(load_tokens(region))
             for region in ["IND", "BR", "US", "SAC", "NA", "BD"]
@@ -345,6 +546,44 @@ def _parse_params():
     if not uid_raw or not uid_raw.isdigit():
         return None, None, (jsonify({"error": "parâmetro 'uid' é obrigatório e deve ser numérico"}), 400)
     return int(uid_raw), region, None
+
+
+@app.route("/token", methods=["GET", "POST"])
+def token():
+    """Converte UID+senha de conta guest EXISTENTE em JWT.
+
+    Não cria contas novas. A senha nunca é devolvida na resposta
+    nem guardada. O segredo do cliente vem só da variável de
+    ambiente FF_CLIENT_SECRET.
+    """
+    uid_raw = (
+        request.args.get("uid", "")
+        or request.form.get("uid", "")
+        or (request.get_json(silent=True) or {}).get("uid", "")
+    )
+    password = (
+        request.args.get("password", "")
+        or request.form.get("password", "")
+        or (request.get_json(silent=True) or {}).get("password", "")
+    )
+    uid_raw = str(uid_raw).strip()
+    password = str(password).strip()
+    if not uid_raw or not uid_raw.isdigit():
+        return jsonify({"error": "parâmetro 'uid' é obrigatório e deve ser numérico"}), 400
+    if not password:
+        return jsonify({"error": "parâmetro 'password' é obrigatório"}), 400
+    client_secret = os.environ.get("FF_CLIENT_SECRET", "").strip()
+    if not client_secret:
+        return jsonify({
+            "error": "conversão de guest em JWT não configurada",
+            "hint": "configure a variável FF_CLIENT_SECRET na Vercel (segredo compartilhado do cliente do jogo)",
+        }), 503
+    result, error = guest_to_jwt(int(uid_raw), password, client_secret)
+    if error:
+        return jsonify(error), 502
+    result = dict(result)
+    result["uid"] = int(uid_raw)
+    return jsonify(result)
 
 
 @app.route("/player")

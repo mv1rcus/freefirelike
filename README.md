@@ -16,6 +16,8 @@ Você manda o UID do jogador, a API procura o perfil dele e envia likes. Simples
 
 A API está no ar em: **https://likesdomarcus.vercel.app**
 
+Versão atual do protocolo: **OB55** (cliente 1.134.14). A OB51 ficou para trás — o jogo está na OB55 desde setembro de 2026.
+
 ## Como usar?
 
 ### 1. Ver se um jogador existe e quantos likes ele tem
@@ -55,7 +57,29 @@ Resposta:
 
 `status: 1` = algum like entrou. `status: 2` = nenhum like entrou.
 
-### 3. Ver se a API está no ar
+### 3. Converter uma conta guest em token JWT
+
+Se você tem uma conta guest do Free Fire (UID + senha criados no jogo), a API converte em token JWT válido para usar nos likes:
+
+```
+GET https://likesdomarcus.vercel.app/token?uid=123456789&password=SENHA_DA_CONTA
+```
+
+Resposta:
+
+```json
+{
+  "token": "eyJhbGciOi...",
+  "open_id": "123456",
+  "lock_region": "BR",
+  "server_url": "https://client.us.freefiremobile.com",
+  "uid": 123456789
+}
+```
+
+> **Limitação importante:** o `/token` só converte contas guest que **já existem**. Ele **não cria contas novas** — a Garena não permite criar conta guest por HTTP (o registro exige uma assinatura HMAC da MSDK, que não é pública). Para ter 100 tokens, é preciso 100 contas guest criadas no jogo (ou em emulador) e converter cada uma aqui.
+
+### 4. Ver se a API está no ar
 
 ```
 GET https://likesdomarcus.vercel.app/health
@@ -70,6 +94,7 @@ GET https://likesdomarcus.vercel.app/health
 | `GET /player?uid=<UID>&server_name=BR` | Mostra apelido, UID e likes do jogador |
 | `GET /like?uid=<UID>&server_name=BR` | Envia likes para o jogador |
 | `GET /like?uid=<UID>&server_name=BR&count=100` | Envia likes, limitando a quantidade de tentativas |
+| `GET /token?uid=<UID>&password=<SENHA>` | Converte UID+senha guest existente em JWT (não cria conta) |
 
 Regiões (`server_name`): `BR`, `US`, `SAC`, `NA`, `IND`, `BD`.
 
@@ -91,6 +116,14 @@ FF_TOKENS_BR=eyJhbGciOi...,eyJhbGciOi...
 FF_TOKENS_IND=eyJhbGciOi...
 FF_TOKENS_BD=eyJhbGciOi...
 ```
+
+Para o endpoint `/token` funcionar, configure também:
+
+```
+FF_CLIENT_SECRET=<segredo compartilhado do cliente do jogo>
+```
+
+Ele não vai no código nem no repositório — só como variável de ambiente na Vercel. Sem ele, o `/token` responde 503.
 
 **Local:** copie o exemplo e preencha com os seus tokens
 

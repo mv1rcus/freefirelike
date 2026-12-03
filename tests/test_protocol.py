@@ -20,3 +20,33 @@ def test_encrypt_decrypt_roundtrip():
 
 def test_no_tokens_by_default():
     assert app.load_tokens("BR") == []
+
+
+def test_release_version_ob55():
+    assert app.RELEASE_VERSION == "OB55"
+    assert app.UNITY_VERSION == "2018.4.12f1"
+    client = app.app.test_client()
+    data = client.get("/health").get_json()
+    assert data["release_version"] == "OB55"
+    assert data["status"] == "ok"
+
+
+def test_encode_login_req_roundtrip():
+    plain = app.encode_login_req("123456", "tok_abc")
+    assert app.try_decrypt(bytes.fromhex(app.encrypt_message(plain))) == plain
+
+
+def test_token_requires_client_secret(monkeypatch):
+    monkeypatch.delenv("FF_CLIENT_SECRET", raising=False)
+    client = app.app.test_client()
+    resp = client.get("/token?uid=123&password=abc")
+    assert resp.status_code == 503
+    assert "FF_CLIENT_SECRET" in resp.get_json()["hint"]
+
+
+def test_token_invalid_params(monkeypatch):
+    monkeypatch.setenv("FF_CLIENT_SECRET", "dummy")
+    client = app.app.test_client()
+    assert client.get("/token").status_code == 400
+    assert client.get("/token?uid=abc&password=x").status_code == 400
+    assert client.get("/token?uid=123").status_code == 400
