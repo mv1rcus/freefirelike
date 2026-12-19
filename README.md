@@ -16,7 +16,7 @@ Você manda o UID do jogador, a API procura o perfil dele e envia likes. Simples
 
 A API está no ar em: **https://likesdomarcus.vercel.app**
 
-Versão atual do protocolo: **OB55** (cliente 1.134.14). A OB51 ficou para trás — o jogo está na OB55 desde setembro de 2026.
+Versão atual do protocolo: **OB56** (cliente 1.135.1). O jogo está na OB56 desde 16 de dezembro de 2026.
 
 ## Como usar?
 

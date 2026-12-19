@@ -55,9 +55,9 @@ from flask import Flask, jsonify, request
 MAIN_KEY = b"Yg&tc%DEuh6%Zc^8"
 MAIN_IV = b"6oyZDr22E3ychjM%"
 
-RELEASE_VERSION = os.environ.get("FF_RELEASE_VERSION", "OB55")
+RELEASE_VERSION = os.environ.get("FF_RELEASE_VERSION", "OB56")
 UNITY_VERSION = os.environ.get("FF_UNITY_VERSION", "2018.4.12f1")
-CLIENT_VERSION = os.environ.get("FF_CLIENT_VERSION", "1.134.14")
+CLIENT_VERSION = os.environ.get("FF_CLIENT_VERSION", "1.135.1")
 USER_AGENT = os.environ.get(
     "FF_USER_AGENT",
     "Dalvik/2.1.0 (Linux; U; Android 9; ASUS_Z01QD Build/PI)",

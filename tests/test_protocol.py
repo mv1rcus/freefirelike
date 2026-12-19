@@ -23,11 +23,11 @@ def test_no_tokens_by_default():
 
 
 def test_release_version_ob55():
-    assert app.RELEASE_VERSION == "OB55"
+    assert app.RELEASE_VERSION == "OB56"
     assert app.UNITY_VERSION == "2018.4.12f1"
     client = app.app.test_client()
     data = client.get("/health").get_json()
-    assert data["release_version"] == "OB55"
+    assert data["release_version"] == "OB56"
     assert data["status"] == "ok"
 
 
