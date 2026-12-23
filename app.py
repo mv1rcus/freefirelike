@@ -4,7 +4,9 @@ Free Fire Like API — implementação limpa, feita do zero.
 O que ela faz (igual à ideia do projeto de referência):
   GET /player?uid=<UID>&server_name=BR
       Consulta o perfil no Garena (GetPlayerPersonalShow) e devolve
-      apelido, UID e quantidade atual de likes.
+      apelido, UID, likes e os campos públicos que vierem na
+      resposta: criação da conta, último login, nível, EXP, região,
+      rank/pontos BR e CS e guilda.
 
   GET /like?uid=<UID>&server_name=BR[&count=1000]
       Consulta os likes antes, envia likes para o UID
@@ -42,6 +44,7 @@ import asyncio
 import binascii
 import json
 import os
+from datetime import datetime, timezone
 
 import aiohttp
 import requests
@@ -173,25 +176,137 @@ def parse_protobuf(data: bytes) -> dict:
     return fields
 
 
+def _int_field(fields: dict, number: int):
+    """Primeiro valor varint do campo, ou None se ausente/tipo errado."""
+    for wire_type, value in fields.get(number, []):
+        if wire_type == 0 and isinstance(value, int):
+            return value
+    return None
+
+
+def _str_field(fields: dict, number: int):
+    """Primeiro valor string UTF-8 do campo, ou None se ausente/inválido."""
+    for wire_type, value in fields.get(number, []):
+        if wire_type == 2 and isinstance(value, (bytes, bytearray)):
+            try:
+                return bytes(value).decode("utf-8")
+            except UnicodeDecodeError:
+                return None
+    return None
+
+
+def _epoch_iso(value):
+    """ISO-8601 UTC para epoch plausível (segundos ou ms), senão None.
+
+    Janela generosa (2010–2100) só para não formatar lixo como data;
+    o valor bruto continua sendo devolvido no campo *_at.
+    """
+    if not isinstance(value, int) or value <= 0:
+        return None
+    seconds = value / 1000 if value >= 10**12 else value
+    if not (1_262_304_000 <= seconds <= 4_102_444_800):  # 2010-01-01 .. 2100-01-01 UTC
+        return None
+    return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+# Números de campo do AccountInfoBasic (schema público
+# AccountPersonalShow.proto) e do ClanInfoBasic no nível superior.
+# Só fatos do protocolo; a decodificação é a nossa, genérica.
+_BASIC_INT_FIELDS = {
+    6: "Level",
+    7: "EXP",
+    14: "Rank",               # rank BR
+    15: "RankingPoints",      # pontos BR
+    30: "CSRank",
+    31: "CSRankingPoints",
+    35: "MaxRank",
+    36: "CSMaxRank",
+    54: "ClanID",
+}
+_BASIC_STR_FIELDS = {
+    5: "Region",
+    13: "ClanName",
+}
+_BASIC_TIME_FIELDS = {
+    24: "LastLoginAt",        # last_login_at (epoch)
+    44: "CreateAt",           # create_at (epoch)
+}
+_CLAN_INT_FIELDS = {
+    1: "ClanID",
+    3: "CaptainID",
+    4: "ClanLevel",
+    5: "Capacity",
+    6: "MemberNum",
+    7: "HonorPoint",
+}
+
+
 def decode_info(data: bytes):
-    """Info { BasicInfo AccountInfo = 1; }
-    BasicInfo { int64 UID = 1; string PlayerNickname = 3; int64 Likes = 21; }"""
+    """AccountPersonalShowInfo { AccountInfoBasic basic_info = 1;
+                                 ClanInfoBasic clan_basic_info = 6; }
+
+    AccountInfoBasic: account_id=1, nickname=3, region=5, level=6,
+    exp=7, clan_name=13, rank=14, ranking_points=15, liked=21,
+    last_login_at=24, cs_rank=30, cs_ranking_points=31, max_rank=35,
+    cs_max_rank=36, create_at=44, clan_id=54.
+
+    UID/PlayerNickname/Likes sempre presentes (compatibilidade).
+    Campos opcionais só entram se vierem na resposta — nada é inventado.
+    Timestamps ganham um irmão *_iso quando o epoch é plausível.
+    """
     try:
         top = parse_protobuf(data)
         account_raw = top.get(1, [(None, None)])[0][1]
         if not isinstance(account_raw, (bytes, bytearray)):
             return None
         info = parse_protobuf(bytes(account_raw))
-        uid = info.get(1, [(None, 0)])[0][1]
-        nickname_raw = info.get(3, [(None, b"")])[0][1]
-        likes = info.get(21, [(None, 0)])[0][1]
+        uid = _int_field(info, 1)
         if not uid:
             return None
-        nickname = (
-            nickname_raw.decode("utf-8", errors="replace")
-            if isinstance(nickname_raw, (bytes, bytearray)) else str(nickname_raw)
-        )
-        return {"UID": int(uid), "PlayerNickname": nickname, "Likes": int(likes)}
+        result = {
+            "UID": int(uid),
+            "PlayerNickname": _str_field(info, 3) or "",
+            "Likes": int(_int_field(info, 21) or 0),
+        }
+        for number, name in _BASIC_INT_FIELDS.items():
+            value = _int_field(info, number)
+            if value is not None:
+                result[name] = int(value)
+        for number, name in _BASIC_STR_FIELDS.items():
+            value = _str_field(info, number)
+            if value:
+                result[name] = value
+        for number, name in _BASIC_TIME_FIELDS.items():
+            value = _int_field(info, number)
+            if value:
+                result[name] = int(value)
+                iso = _epoch_iso(value)
+                if iso:
+                    result[name + "ISO"] = iso
+
+        guild = {}
+        clan_raw = top.get(6, [(None, None)])[0][1]
+        if isinstance(clan_raw, (bytes, bytearray)) and clan_raw:
+            try:
+                clan = parse_protobuf(bytes(clan_raw))
+            except Exception:
+                clan = {}
+            for number, name in _CLAN_INT_FIELDS.items():
+                value = _int_field(clan, number)
+                if value is not None:
+                    guild[name] = int(value)
+            clan_name = _str_field(clan, 2)
+            if clan_name:
+                guild["ClanName"] = clan_name
+        # Sem clan_basic_info, aproveita clan_id/clan_name do basic_info.
+        if not guild:
+            if result.get("ClanID"):
+                guild["ClanID"] = result["ClanID"]
+            if result.get("ClanName"):
+                guild["ClanName"] = result["ClanName"]
+        if guild:
+            result["Guild"] = guild
+        return result
     except Exception:
         return None
 

@@ -26,13 +26,26 @@ Versão atual do protocolo: **OB56** (cliente 1.135.1). O jogo está na OB56 des
 GET https://likesdomarcus.vercel.app/player?uid=3197059560&server_name=BR
 ```
 
-Resposta:
+Resposta (os campos além de UID/nick/likes só aparecem se a Garena
+devolver na consulta):
 
 ```json
 {
   "PlayerNickname": "NICK",
   "UID": 3197059560,
-  "Likes": 5432
+  "Likes": 5432,
+  "Level": 60,
+  "EXP": 964636,
+  "Region": "BR",
+  "Rank": 211,
+  "RankingPoints": 2541,
+  "CSRank": 213,
+  "CSRankingPoints": 261,
+  "CreateAt": 1641537056,
+  "CreateAtISO": "2022-01-07T06:30:56Z",
+  "LastLoginAt": 1736104939,
+  "LastLoginAtISO": "2025-01-05T19:22:19Z",
+  "Guild": { "ClanID": 123456789, "ClanName": "GuildaX", "ClanLevel": 6, "MemberNum": 40 }
 }
 ```
 
